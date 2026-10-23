@@ -1884,32 +1884,6 @@ class LuaTableDelegate(QStyledItemDelegate):
                 return False  # 放行给编辑器，插入换行
         return super().eventFilter(obj, event)
 
-    def _comment_text_span(self, view, src, row: int, anchor_col: int = 1):
-        """备注行跨列文本的起笔 x（锚点列左缘 + 8px 内边距）与像素宽度。
-
-        供非锚点列计算"文本未覆盖区域"：这些列不能画全格背景（Qt 按列
-        从左到右绘制，后画的列背景会盖住锚点列已画的跨列文本），只能
-        在文本右侧补画本格状态色，保证整列选中等高亮不被截断。"""
-        if view is None or not hasattr(view, 'columnViewportPosition'):
-            return 0, 0
-        try:
-            x = view.columnViewportPosition(anchor_col) + 8
-        except Exception:
-            return 0, 0
-        if not isinstance(src, LuaTableModel):
-            return x, 0
-        t_idx = src.index(row, 1)
-        if not t_idx.isValid():
-            return x, 0
-        text = src.data(t_idx, Qt.UserRole)
-        if not isinstance(text, str) or not text:
-            return x, 0
-        # 与锚点列绘制保持同一字体（斜体、字号-1）
-        font = QFont(view.font())
-        font.setItalic(True)
-        font.setPointSize(font.pointSize() - 1)
-        return x, QFontMetrics(font).horizontalAdvance(text)
-
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex):
         model = index.model()
         if isinstance(model, QSortFilterProxyModel):
@@ -1936,22 +1910,26 @@ class LuaTableDelegate(QStyledItemDelegate):
             view = option.widget or self.parent()
 
             # ---- 备注行整行渲染（不分列、一行完整显示）----
-            # 备注文本不再挤在第 1 数据列内按列宽截断，而是由"锚点列"
-            # （第 1 数据列；若它已被横向滚动移出视口，则退化为当前视图
-            # 第一个可见列）起笔，一直画到视口右缘，一行完整展示。
-            # 注意：Qt 按列从左到右逐格绘制，非锚点列不能再画全格背景
-            # （会把锚点列已画的跨列文本盖掉），只能在文本未覆盖的区域
-            # 补画本格自己的状态色（整列选中等高亮不能断）。
-            anchor_col = 1
+            # 备注文本属于整行：以"文本原点"（第 1 数据列左缘 + 8px；
+            # 若第 1 列已被横向滚动移出视口，则退化为当前视图第一个
+            # 可见列左缘 + 8px）为基准起笔，每个可见单元格只把自己
+            # 范围内那段文本切片画出来（裁剪到本格 rect）。这样任意
+            # 局部重绘（鼠标悬停高亮、ToolTip、滚动等通常只重绘单个/
+            # 部分单元格）都能自洽恢复整行文本——早期版本只让"锚点列"
+            # 画整行文本，悬停时其他格被重绘即把那段文字盖掉，表现为
+            # "除第一个格外文字全部消失"。
+            text_origin_x = None
             if view is not None and hasattr(view, 'columnViewportPosition'):
                 try:
-                    if view.columnViewportPosition(1) + view.columnWidth(1) <= 0:
+                    pos1 = view.columnViewportPosition(1)
+                    if pos1 + view.columnWidth(1) <= 0:
                         first_vis = view.columnAt(0)
-                        if first_vis > anchor_col:
-                            anchor_col = first_vis
+                        if first_vis > 0:
+                            text_origin_x = view.columnViewportPosition(first_vis) + 8
+                    else:
+                        text_origin_x = pos1 + 8
                 except Exception:
-                    pass
-            is_anchor = (col == anchor_col)
+                    text_origin_x = None
 
             # ---- 获取行列高亮信息 ----
             hl_row = -1
@@ -1994,31 +1972,8 @@ class LuaTableDelegate(QStyledItemDelegate):
             else:
                 bg = QColor(Theme.CMT_BG)  # 内联注释行
 
-            # 整行矩形：锚点列左缘 → 视口右缘
-            row_rect = QRect(option.rect)
-            if is_anchor:
-                vp_w = view.viewport().width() \
-                    if (view is not None and hasattr(view, 'viewport')) else 0
-                if vp_w > row_rect.left():
-                    row_rect = QRect(row_rect.left(), row_rect.top(),
-                                     max(1, vp_w - row_rect.left()),
-                                     row_rect.height())
-
-            # 背景填充：锚点列画满整行；行号列只画自己；
-            # 其余数据列只在跨列文本未覆盖的区域补画（见上方说明）
-            if is_anchor or col == 0:
-                painter.fillRect(row_rect if is_anchor else option.rect, bg)
-            elif col > 0:
-                span_x, span_w = self._comment_text_span(
-                    view, src, row, anchor_col)
-                x0 = min(max(option.rect.left(), span_x + span_w),
-                         option.rect.right())
-                if x0 < option.rect.right():
-                    painter.fillRect(
-                        QRect(x0, option.rect.top(),
-                              option.rect.right() - x0, option.rect.height()),
-                        bg
-                    )
+            # 背景：每格画满自己的 rect（局部重绘自洽，见上方说明）
+            painter.fillRect(option.rect, bg)
 
             # 选中/高亮行的行号列左侧标记条
             if col == 0 and (is_selected or is_highlighted):
@@ -2026,34 +1981,58 @@ class LuaTableDelegate(QStyledItemDelegate):
                                     4, option.rect.height())
                 painter.fillRect(marker_rect, QColor(Theme.MARKER))
 
-            # 绘制文本（锚点列画整行完整文本，一行显示、不做省略截断）
-            if is_anchor:
-                text = ''
+            # 备注文本的字体/颜色（斜体小一号，按行类型区分颜色）
+            if is_structural and src._resolve_row(row)[0] == LuaTableModel.ROW_RETURN:
+                text_pen = QColor(Theme.RET_TEXT)  # return 紫色
+            elif is_structural:
+                text_pen = QColor(Theme.HDR_CMT_TEXT)  # 头注释深绿
+            else:
+                text_pen = QColor(Theme.CMT_TEXT)  # 内联注释灰
+            text_font = QFont(option.font)
+            text_font.setItalic(True)
+            text_font.setPointSize(text_font.pointSize() - 1)
+
+            def _note_text() -> str:
+                """取本行备注全文（第 1 数据列持有；换行折叠为空格按单行渲染）"""
+                t = ''
                 t_idx = src.index(row, 1)
                 if t_idx.isValid():
-                    text = src.data(t_idx, Qt.UserRole) or ''
-                # 根据行类型设置文字颜色
-                if is_structural and src._resolve_row(row)[0] == LuaTableModel.ROW_RETURN:
-                    painter.setPen(QColor(Theme.RET_TEXT))  # return 紫色
-                elif is_structural:
-                    painter.setPen(QColor(Theme.HDR_CMT_TEXT))  # 头注释深绿
-                else:
-                    painter.setPen(QColor(Theme.CMT_TEXT))  # 内联注释灰
-                font = QFont(option.font)
-                font.setItalic(True)
-                font.setPointSize(font.pointSize() - 1)
-                painter.setFont(font)
+                    t = src.data(t_idx, Qt.UserRole) or ''
+                if t and ('\n' in t or '\r' in t):
+                    t = t.replace('\r\n', ' ').replace('\n', ' ').replace('\r', ' ')
+                return t
 
-                rect = row_rect.adjusted(8, 0, -8, 0)
-                # 完整显示：不再 elide；超出视口的部分由 drawText 自然裁剪，
-                # 鼠标悬停仍有 ToolTip 可查看全文
-                painter.drawText(rect, Qt.AlignLeft | Qt.AlignVCenter, text)
+            # 绘制文本切片（col >= 1 每格各画自己范围内的一段）
+            if col >= 1 and text_origin_x is not None \
+                    and option.rect.right() > text_origin_x:
+                text = _note_text()
+                if text:
+                    painter.setPen(text_pen)
+                    painter.setFont(text_font)
+                    painter.save()
+                    painter.setClipRect(option.rect)
+                    vp_w = view.viewport().width()
+                    # 从文本原点的绝对位置起笔，宽度给足，由 clip 裁剪到本格
+                    painter.drawText(
+                        QRect(text_origin_x, option.rect.top(),
+                              max(1, vp_w - text_origin_x),
+                              option.rect.height()),
+                        Qt.AlignLeft | Qt.AlignVCenter, text)
+                    painter.restore()
+            elif col == 1:
+                # 兜底：拿不到视图信息（合成绘制等异常路径）时只在本格内
+                # 绘制，避免每个可见格重复画整段文本
+                text = _note_text()
+                if text:
+                    painter.setPen(text_pen)
+                    painter.setFont(text_font)
+                    rect = option.rect.adjusted(8, 0, -8, 0)
+                    painter.drawText(rect, Qt.AlignLeft | Qt.AlignVCenter, text)
 
-            # 绘制底部分隔线（锚点列画满整行）
+            # 绘制底部分隔线
             painter.setPen(QColor(Theme.SEP_LINE))
             painter.drawLine(
-                row_rect.bottomLeft() if is_anchor else option.rect.bottomLeft(),
-                row_rect.bottomRight() if is_anchor else option.rect.bottomRight()
+                option.rect.bottomLeft(), option.rect.bottomRight()
             )
 
             # 选区外沿描边

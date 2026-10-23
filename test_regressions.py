@@ -810,6 +810,64 @@ def test_comment_text_normalization():
     assert comments[0].comment_text == '-- 999999'
 
 
+def test_comment_row_partial_repaint_keeps_text():
+    """备注行局部重绘自洽：悬停/ToolTip 触发单格重绘时，每个数据列都必须
+    自己重画自己范围内的文本切片。曾因只让"锚点列"画整行文本、其他列重绘
+    时先用背景预填充，悬停即把非首列的文字抹掉（"除第一个格外文字全部
+    消失"）。"""
+    from PySide6.QtGui import QImage, QPainter, QColor
+    from PySide6.QtWidgets import QStyleOptionViewItem
+    from lua_table_editor import LuaTableView, LuaTableDelegate, Theme
+    src = ('T = {\n'
+           '    {id=1, a="x"},\n'
+           '    -- 备注内容足够长以便跨越多列渲染验证局部重绘自洽性测试文本一二三\n'
+           '    {id=2, a="y"},\n'
+           '}')
+    d = LuaParser.parse(src)
+    m = LuaTableModel()
+    m.set_data(d)
+    view = LuaTableView()
+    view.setModel(m)
+    view.setItemDelegate(LuaTableDelegate())
+    view.resize(700, 300)
+    for c in range(m.columnCount()):
+        view.setColumnWidth(c, 60)   # 窄列 → 备注文本跨多列
+    view.show()
+    app.processEvents()
+
+    cmt_row = next(r for r in range(m.rowCount())
+                   if m._resolve_row(r)[0] == LuaTableModel.ROW_INLINE_COMMENT)
+    delegate = view.itemDelegate()
+    bg = QColor(Theme.CMT_BG).rgb()
+
+    def repaint_cell(col):
+        """只重绘单个单元格（模拟悬停高亮/ToolTip 的局部重绘）"""
+        idx = m.index(cmt_row, col)
+        rect = view.visualRect(idx)
+        assert rect.width() > 0 and rect.height() > 0, f"col {col} 不可见"
+        img = QImage(rect.width(), rect.height(), QImage.Format_ARGB32)
+        img.fill(bg)
+        p = QPainter(img)
+        p.translate(-rect.left(), -rect.top())
+        opt = QStyleOptionViewItem()
+        opt.rect = rect
+        opt.widget = view
+        opt.font = view.font()
+        delegate.paint(p, opt, idx)
+        p.end()
+        # 排除底部通栏分隔线，只数文字带区域的非背景像素
+        return sum(
+            1 for y in range(3, img.height() - 3)
+            for x in range(img.width())
+            if QColor(img.pixel(x, y)).rgb() != bg
+        )
+
+    assert repaint_cell(1) > 0, "第 1 数据列单独重绘时无文字"
+    assert repaint_cell(2) > 0, "第 2 数据列单独重绘时无文字（悬停复现的 BUG）"
+    assert repaint_cell(0) == 0, "行号列出现文字（备注切片越界）"
+    view.hide()
+
+
 def main():
     tests = [
         test_bom_declaration_preserved,
@@ -853,6 +911,7 @@ def main():
         test_column_selection_repaint_fast,
         test_header_click_selects_column,
         test_flags_cache_invalidation,
+        test_comment_row_partial_repaint_keeps_text,
     ]
     print("=" * 68)
     print("Lua Table Editor 回归测试")
