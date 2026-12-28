@@ -80,6 +80,10 @@ class Theme:
     DUP_TEXT        = '#c0392b'
     DUP_MARKER      = '#e8836b'
 
+    # ---- 缺失字段提示（该行没写这个字段，区别于字段存在但为空）----
+    MISSING_TEXT    = '#9aa3b2'
+    MISSING_BORDER  = '#cbd3de'
+
     # ---- 注释 / 结构行（语义色）----
     HDR_CMT_BG      = '#f0f6ed'   # 头注释底
     HDR_CMT_TEXT    = '#166534'   # 头注释深绿
@@ -126,6 +130,13 @@ class RowEntry:
     row_key: str = ""          # Lua 表中的键（如 "1", "101", "'name'"），空=无显式键
     _raw_lines: list = field(default_factory=list)  # 原始文件行文本（用于精确还原）
     _dirty: bool = False       # 行数据是否被修改过
+
+
+def _set_pasted_value(row: RowEntry, field_name: str, value):
+    """粘贴/填充写入单元格：空值不创建新字段，保留“缺字段”提示语义。"""
+    if (value is None or value == '') and field_name not in row.data:
+        return
+    row.data[field_name] = value
 
 
 @dataclass
@@ -911,6 +922,11 @@ class LuaTableModel(QAbstractTableModel):
     ROW_BLANK = 'blank'                    # 表体中的空行（不可编辑，仅占位保留原文）
     ROW_RETURN = 'return'                  # return data 行
 
+    # 缺失字段提示：专用角色不改动 Display/Edit/UserRole，避免影响查找、
+    # 筛选、复制与重复值统计（它们仍按原值语义工作）
+    MISSING_ROLE = Qt.UserRole + 2
+    MISSING_HINT = '（此行没有该字段）\n填入内容后会自动补充该字段和数据'
+
     # 类级别缓存：行号列字体（避免每行 data() 调用都创建 QFont）
     _row_number_font: QFont = None
 
@@ -1242,6 +1258,12 @@ class LuaTableModel(QAbstractTableModel):
         row = self._data.rows[real_idx]
         field_names = self._data.field_names
 
+        if role == self.MISSING_ROLE:
+            # 数据行里根本没写这个字段 → 提示；注释/空行不算缺失
+            return (row_type == self.ROW_DATA and col >= 1
+                    and col - 1 < len(field_names)
+                    and field_names[col - 1] not in row.data)
+
         # 注释行
         if row.row_type == 'comment':
             if col == 1:
@@ -1352,6 +1374,7 @@ class LuaTableModel(QAbstractTableModel):
         field_names = self._data.field_names
         if col - 1 < len(field_names):
             fn = field_names[col - 1]
+            had_field = fn in row_entry.data
             old_val = row_entry.data.get(fn, '')
             parsed = LuaParser._parse_value(str(value))
 
@@ -1363,11 +1386,18 @@ class LuaTableModel(QAbstractTableModel):
             if old_val == parsed or (old_val is None and parsed == ''):
                 return False
 
-            # 记录 undo：使用 real_idx（data.rows 索引）而非逻辑行号
-            self._undo_stack.append((real_idx, col, old_val))
+            # 缺失字段只有真正填入数据才补键；填 nil/空不算填入，
+            # 否则字段会出现“界面有键、保存又被省略”的假补充
+            if not had_field and (parsed is None or parsed == ''):
+                return False
+
+            # 记录 undo：使用 real_idx（data.rows 索引）而非逻辑行号；
+            # 第 4 项记录编辑前字段是否存在，撤销时据此恢复“字段缺失”，
+            # 不再把原本没有的字段错误地还原成空字段
+            self._undo_stack.append((real_idx, col, old_val, had_field))
             self._redo_stack.clear()
 
-            row_entry.data[fn] = parsed
+            row_entry.data[fn] = parsed  # 字段原本不存在时，赋值即自动补充字段+数据
             row_entry._dirty = True
             self._data.modified = True
             # 增量更新重复值计数（旧值-1，新值+1）：此前每次编辑都全表
@@ -1445,6 +1475,19 @@ class LuaTableModel(QAbstractTableModel):
         row_type, _ = self._resolve_row(row)
         return row_type in (self.ROW_HEADER_COMMENT, self.ROW_RETURN)
 
+    def is_field_missing(self, row: int, col: int) -> bool:
+        """该数据行是否根本没有写入列对应字段（区别于“字段存在但为空”）"""
+        if not self._data or row < 0 or col <= 0:
+            return False
+        row_type, real_idx = self._resolve_row(row)
+        if row_type != self.ROW_DATA or real_idx is None \
+                or real_idx >= len(self._data.rows):
+            return False
+        fields = self._data.field_names
+        if col - 1 >= len(fields):
+            return False
+        return fields[col - 1] not in self._data.rows[real_idx].data
+
     # ---- 撤销 / 重做 ----
     def _row_matches_raw(self, row: 'RowEntry') -> bool:
         """判断某行当前内容是否与其原始文本完全一致（用于撤销后清除脏标记）"""
@@ -1486,8 +1529,9 @@ class LuaTableModel(QAbstractTableModel):
             return False
 
         # 解析 entry 格式：
-        #   (row, -1, old_val)           → 行级别操作，row 是 data.rows 索引
-        #   (row, col, old_val)          → 单元格操作，row 是 data.rows 索引
+        #   (row, -1, old_val)             → 行级别操作，row 是 data.rows 索引
+        #   (row, col, old_val)            → 单元格操作（旧格式/填充柄兼容）
+        #   (row, col, old_val, had_field) → 单元格操作，had_field=编辑前字段是否存在
         #   (row, col, old_val, '__hdr__') → 头注释行编辑，row 是 header_comments 索引
         is_header = (len(entry) == 4 and entry[3] == '__hdr__')
         row, col, old_val = entry[0], entry[1], entry[2]
@@ -1533,9 +1577,13 @@ class LuaTableModel(QAbstractTableModel):
             if fn is None:
                 return False
             current = re.data.get(fn, '')
-            re.data[fn] = old_val
-            # 清理空值
-            if old_val is None or old_val == '':
+            current_present = fn in re.data
+            had_field = (entry[3] if len(entry) >= 4 and isinstance(entry[3], bool)
+                         else True)  # 旧格式条目按“原本有字段”处理
+            if had_field:
+                re.data[fn] = old_val
+            else:
+                # 编辑前该字段不存在：撤销必须删掉键，恢复缺失提示
                 re.data.pop(fn, None)
         else:
             return False
@@ -1543,7 +1591,9 @@ class LuaTableModel(QAbstractTableModel):
         # 撤销后重算脏标记：若该行已回到原始值则不再标脏，避免保存时整行被重排
         re._dirty = not self._row_matches_raw(re)
 
-        self._redo_stack.append((row, col, current))
+        self._redo_stack.append((row, col, current, current_present)
+                                if re.row_type == 'data' and col > 0
+                                else (row, col, current))
         self._data.modified = True
         self._mark_dups_dirty()
         idx = self.index(row, col)
@@ -1604,14 +1654,22 @@ class LuaTableModel(QAbstractTableModel):
             if fn is None:
                 return False
             current = re.data.get(fn, '')
-            re.data[fn] = new_val
+            current_present = fn in re.data
+            new_present = (entry[3] if len(entry) >= 4 and isinstance(entry[3], bool)
+                           else True)
+            if new_present:
+                re.data[fn] = new_val
+            else:
+                re.data.pop(fn, None)
         else:
             return False
 
         # 重做后重算脏标记（重做即重新应用修改，通常行仍为脏）
         re._dirty = not self._row_matches_raw(re)
 
-        self._undo_stack.append((row, col, current))
+        self._undo_stack.append((row, col, current, current_present)
+                                if re.row_type == 'data' and col > 0
+                                else (row, col, current))
         self._data.modified = True
         self._mark_dups_dirty()
         idx = self.index(row, col)
@@ -1790,9 +1848,41 @@ class LuaTableModel(QAbstractTableModel):
 # ============================================================================
 
 class LuaTableDelegate(QStyledItemDelegate):
-    """自定义绘制委托：注释行渲染 + 长文本省略 + 提示"""
+    """自定义绘制委托：注释行渲染 + 按单元格宽高自适应换行/省略 + 提示"""
 
-    MAX_CHARS = 40  # 单元格最多显示字符数
+    @staticmethod
+    def _elide_multiline(text: str, fm: QFontMetrics, rect: QRect, flags) -> str:
+        """按单元格实际高度折行截断，末尾补省略号（二分查找，最多 O(log N) 次测量）"""
+        def fits(s: str) -> bool:
+            return fm.boundingRect(rect, flags, s).height() <= rect.height()
+
+        if fits(text):
+            return text
+        lo, hi = 0, len(text)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if fits(text[:mid].rstrip() + '…'):
+                lo = mid
+            else:
+                hi = mid - 1
+        return (text[:lo].rstrip() + '…') if lo > 0 else '…'
+
+    def _draw_cell_text(self, painter: QPainter, rect: QRect, text: str, color: str):
+        """按单元格宽高绘制文本：不再用固定字符上限。
+
+        单行按列宽精确省略；拉高行后按可用行数自动换行，足够高时完整显示。
+        """
+        fm = painter.fontMetrics()
+        line_h = fm.height()
+        max_lines = max(1, rect.height() // max(1, line_h))
+        painter.setPen(QColor(color))
+        if max_lines == 1 and '\n' not in text and '\r' not in text:
+            elided = fm.elidedText(text, Qt.ElideRight, max(0, rect.width()))
+            painter.drawText(rect, Qt.AlignLeft | Qt.AlignVCenter, elided)
+            return
+        flags = Qt.TextWordWrap | Qt.TextWrapAnywhere
+        shown = self._elide_multiline(text, fm, rect, flags)
+        painter.drawText(rect, Qt.AlignLeft | Qt.AlignVCenter | flags, shown)
 
     # ---- 多行编辑支持：含真实换行符的单元格用 QPlainTextEdit ----
     def _cell_text(self, index) -> str:
@@ -2100,14 +2190,26 @@ class LuaTableDelegate(QStyledItemDelegate):
 
         # 绘制文本（省略长文本）
         if col > 0:
+            is_missing = bool(src.data(src_index, LuaTableModel.MISSING_ROLE))
             text = src.data(src_index, Qt.UserRole) or ''
             if not isinstance(text, str):
                 text = str(text)
             rect = option.rect.adjusted(6, 0, -6, 0)
 
+            if is_missing:
+                # 该行没有这个字段：虚线框 + 灰色占位符，和"有字段但为空"
+                # 的普通空格区分开；悬停/详情面板会给出文字说明
+                painter.save()
+                painter.setPen(QPen(QColor(Theme.MISSING_BORDER), 1, Qt.DashLine))
+                painter.drawRect(option.rect.adjusted(2, 2, -2, -2))
+                missing_font = QFont(option.font)
+                missing_font.setItalic(True)
+                painter.setFont(missing_font)
+                painter.setPen(QColor(Theme.MISSING_TEXT))
+                painter.drawText(rect, Qt.AlignLeft | Qt.AlignVCenter, '—')
+                painter.restore()
             # 重复值用橙红色文字 + 底部标记线
-            if is_dup:
-                painter.setPen(QColor(Theme.DUP_TEXT))
+            elif is_dup:
                 # 底部橙色标记线
                 line_y = option.rect.bottom() - 1
                 painter.fillRect(
@@ -2119,25 +2221,9 @@ class LuaTableDelegate(QStyledItemDelegate):
                 dup_marker = QRect(option.rect.left(), option.rect.top(),
                                    3, option.rect.height())
                 painter.fillRect(dup_marker, QColor(Theme.DUP_MARKER))
-            elif len(text) > self.MAX_CHARS:
-                painter.setPen(QColor(Theme.TEXT))
+                self._draw_cell_text(painter, rect, text, Theme.DUP_TEXT)
             else:
-                painter.setPen(QColor(Theme.TEXT))
-
-            if '\n' in text or '\r' in text:
-                # 文本含真实换行符（如 Lua 里的 \n 经解析所得）：
-                # QTableView 默认 textElideMode 不换行，drawText 直接画会把 \n 当普通字符，
-                # 导致“换行不渲染”。用多行模式绘制，并裁剪超出单元格的部分。
-                painter.drawText(
-                    rect,
-                    Qt.AlignLeft | Qt.AlignTop | Qt.TextWordWrap,
-                    text,
-                )
-            elif len(text) > self.MAX_CHARS:
-                elided = text[:self.MAX_CHARS] + '...'
-                painter.drawText(rect, Qt.AlignLeft | Qt.AlignVCenter, elided)
-            else:
-                painter.drawText(rect, Qt.AlignLeft | Qt.AlignVCenter, text)
+                self._draw_cell_text(painter, rect, text, Theme.TEXT)
         else:
             # 行号
             super().paint(painter, option, index)
@@ -2259,7 +2345,10 @@ class LuaTableDelegate(QStyledItemDelegate):
                 src_row = index.row()
 
             if isinstance(src, LuaTableModel) and index.column() > 0:
-                text = src.get_full_value(src_row, index.column())
+                if src.is_field_missing(src_row, index.column()):
+                    text = LuaTableModel.MISSING_HINT
+                else:
+                    text = src.get_full_value(src_row, index.column())
                 if text:
                     QToolTip.showText(event.globalPos(), text, view)
                     return True
@@ -2954,10 +3043,14 @@ class LuaTableView(QTableView):
                     continue
                 fn = fields[pc - 1]
                 new_val = self._compute_fill(vals, i)
+                had_field = fn in re.data
                 old_val = re.data.get(fn, '')
-                if old_val != new_val:
+                if not had_field and (new_val is None or new_val == ''):
+                    continue  # 填充空值不算补字段，保留缺失提示
+                if old_val != new_val or not had_field:
                     # 记录 undo（使用 data.rows 索引，与 setData 保持一致）
-                    src._undo_stack.append((di, pc, old_val))
+                    # 第 4 项记录填充前字段是否存在，撤销后要恢复缺失提示
+                    src._undo_stack.append((di, pc, old_val, had_field))
                     src._redo_stack.clear()
                 re.data[fn] = new_val
                 re._dirty = True
@@ -3965,6 +4058,7 @@ class HelpDialog(QDialog):
     <li>按 <code>Enter</code> 键确认编辑并移动到下一行</li>
     <li>按 <code>Tab</code> 移动到下一个单元格</li>
     <li>编辑后标签页标题会显示 <b>*</b> 标记，表示有未保存更改</li>
+    <li><b>虚线框 + 灰色 —</b> 表示该行<b>没有写这个字段</b>（不是字段为空）；直接填入内容即自动补充该字段和数据</li>
 </ul>
 
 <h3>撤销与重做</h3>
@@ -4110,7 +4204,7 @@ class HelpDialog(QDialog):
 <ul>
     <li><b>点击单元格</b>选中，会出现<b>黑色边框</b>提示</li>
     <li><b>拖拽鼠标</b>可连续选中多个单元格</li>
-    <li>鼠标<b>悬停</b>单元格可显示完整 ToolTip</li>
+    <li>鼠标<b>悬停</b>单元格可显示完整 ToolTip；缺失字段会提示"填入内容后自动补充"</li>
     <li><b>拖拽列头边缘</b>可调整列宽</li>
     <li><b>右键表格</b>可快速添加/删除行、添加列</li>
     <li><b>Shift+点击</b>可多选行进行批量删除</li>
@@ -5660,7 +5754,8 @@ class MainWindow(QMainWindow):
                     for fn, val_str in entry.items():
                         if fn.startswith('__') or val_str is None or fn not in dst_fields:
                             continue
-                        data.rows[new_data_idx].data[fn] = LuaParser._parse_value(val_str)
+                        _set_pasted_value(data.rows[new_data_idx], fn,
+                                          LuaParser._parse_value(val_str))
             model.safe_notify_reset()
             self._update_statusbar()
             return
@@ -5703,7 +5798,8 @@ class MainWindow(QMainWindow):
                     for fn, val_str in entry.items():
                         if fn.startswith('__') or val_str is None or fn not in dst_fields:
                             continue
-                        data.rows[data_idx].data[fn] = LuaParser._parse_value(val_str)
+                        _set_pasted_value(data.rows[data_idx], fn,
+                                          LuaParser._parse_value(val_str))
             model.safe_notify_reset()
         else:
             # 单元格粘贴：填入选区（行从选区顶部开始堆叠，字段按选区起始列对齐）
@@ -5738,7 +5834,8 @@ class MainWindow(QMainWindow):
                     for j, (fn, val_str) in enumerate(field_items):
                         tc = target_min_col + j
                         if tc - 1 < len(dst_fields):
-                            data.rows[t_data_idx].data[fn] = LuaParser._parse_value(val_str)
+                            _set_pasted_value(data.rows[t_data_idx], fn,
+                                              LuaParser._parse_value(val_str))
                     data.rows[t_data_idx]._dirty = True
             model.safe_notify_reset()
 
@@ -5793,7 +5890,7 @@ class MainWindow(QMainWindow):
                     if ci < len(dst_fields):
                         fn = dst_fields[ci]
                         val = LuaParser._parse_value(cell_val.strip()) if cell_val.strip() else ''
-                        data.rows[data_idx].data[fn] = val
+                        _set_pasted_value(data.rows[data_idx], fn, val)
             model.safe_notify_reset()
             data.modified = True
             model._mark_dups_dirty()
@@ -5834,7 +5931,7 @@ class MainWindow(QMainWindow):
                     if ci < len(dst_fields):
                         fn = dst_fields[ci]
                         val = LuaParser._parse_value(cell_val.strip()) if cell_val.strip() else ''
-                        data.rows[data_idx].data[fn] = val
+                        _set_pasted_value(data.rows[data_idx], fn, val)
             model.safe_notify_reset()
         else:
             # 从目标格开始填充
@@ -5859,7 +5956,7 @@ class MainWindow(QMainWindow):
                     if tc - 1 < len(dst_fields):
                         fn = dst_fields[tc - 1]
                         val = LuaParser._parse_value(cell_val.strip()) if cell_val.strip() else ''
-                        data.rows[t_data_idx].data[fn] = val
+                        _set_pasted_value(data.rows[t_data_idx], fn, val)
                         # 覆盖已有单元格时必须标脏，否则保存时该行仍输出旧原始文本导致静默丢失
                         data.rows[t_data_idx]._dirty = True
             model.safe_notify_reset()
@@ -5965,7 +6062,8 @@ class MainWindow(QMainWindow):
                     for fn, val_str in entry.items():
                         if fn.startswith('__') or val_str is None or fn not in dst_fields:
                             continue
-                        data.rows[data_idx].data[fn] = LuaParser._parse_value(val_str)
+                        _set_pasted_value(data.rows[data_idx], fn,
+                                          LuaParser._parse_value(val_str))
                 insert_at += 1
 
             model.safe_notify_reset()
@@ -6578,7 +6676,10 @@ class MainWindow(QMainWindow):
 
         field = model.headerData(idx.column(), Qt.Horizontal, Qt.DisplayRole) or '-'
         row_num = src_idx.row() + 1
-        content = model.get_full_value(src_idx.row(), idx.column())
+        if model.is_field_missing(src_idx.row(), idx.column()):
+            content = model.MISSING_HINT
+        else:
+            content = model.get_full_value(src_idx.row(), idx.column())
 
         self._detail_panel.show_detail(str(field), str(row_num), content)
 

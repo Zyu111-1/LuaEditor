@@ -868,6 +868,199 @@ def test_comment_row_partial_repaint_keeps_text():
     view.hide()
 
 
+def test_missing_field_role_distinguishes_missing_from_empty():
+    """缺失字段专用角色：区分“没写这个字段”和“写了字段但值为空”。"""
+    src = ('T = {\n'
+           '    {id=1, A=10},\n'
+           '    {id=2},\n'
+           '    {id=3, A=""},\n'
+           '}')
+    d = LuaParser.parse(src)
+    m = LuaTableModel()
+    m.set_data(d)
+    col = d.field_names.index('A') + 1
+    flags = [m.data(m.index(r, col), LuaTableModel.MISSING_ROLE)
+             for r in range(3)]
+    assert flags == [False, True, False], f"缺失标记错误: {flags}"
+    assert m.is_field_missing(1, col) is True
+    assert m.is_field_missing(0, col) is False
+    assert m.data(m.index(1, col), Qt.EditRole) == '', "编辑器应从空值开始"
+
+
+def test_filling_missing_field_adds_key_and_undo_restores_absence():
+    """缺失格填入数据后自动补字段与数据；撤销必须真正删掉该键。"""
+    src = 'T = {\n    {id=1, A=10},\n    {id=2},\n}'
+    d = LuaParser.parse(src)
+    m = LuaTableModel()
+    m.set_data(d)
+    col = d.field_names.index('A') + 1
+    idx = m.index(1, col)
+
+    assert 'A' not in d.rows[1].data
+    assert m.setData(idx, '20') is True
+    assert d.rows[1].data.get('A') == 20, "填入后没有自动补上字段和数据"
+    assert m.data(idx, LuaTableModel.MISSING_ROLE) is False
+    assert '{id=2, A=20, }' in LuaSerializer.serialize(d), "保存时新字段丢失"
+
+    assert m.undo() is True
+    assert 'A' not in d.rows[1].data, "撤销后字段应恢复为缺失，而非空值"
+    assert m.data(idx, LuaTableModel.MISSING_ROLE) is True
+    assert m.redo() is True
+    assert d.rows[1].data.get('A') == 20
+    assert m.undo() is True
+    assert 'A' not in d.rows[1].data, "二次撤销后字段仍应缺失"
+
+
+def test_missing_field_empty_input_stays_missing():
+    """填入空串或 nil 不算补字段，缺失提示保持；也不产生撤销记录。"""
+    d = LuaParser.parse('T = {\n    {id=1, A=10},\n    {id=2},\n}')
+    m = LuaTableModel()
+    m.set_data(d)
+    col = d.field_names.index('A') + 1
+    idx = m.index(1, col)
+    assert m.setData(idx, '') is False
+    assert m.setData(idx, 'nil') is False
+    assert 'A' not in d.rows[1].data
+    assert m.data(idx, LuaTableModel.MISSING_ROLE) is True
+    assert m.has_undo() is False
+
+
+def test_undo_present_empty_field_keeps_key():
+    """字段原本存在但为空时，撤销只恢复空值，不得误判为字段缺失。"""
+    d = LuaParser.parse('T = {\n    {id=1, A=""},\n}')
+    m = LuaTableModel()
+    m.set_data(d)
+    col = d.field_names.index('A') + 1
+    idx = m.index(0, col)
+    assert 'A' in d.rows[0].data
+    assert m.data(idx, LuaTableModel.MISSING_ROLE) is False
+    assert m.setData(idx, '9') is True
+    assert m.undo() is True
+    assert d.rows[0].data.get('A') == '', "撤销后空字段值不对"
+    assert 'A' in d.rows[0].data, "撤销后字段被误删"
+    assert m.data(idx, LuaTableModel.MISSING_ROLE) is False
+
+
+def test_missing_field_cell_drawn_with_marker():
+    """缺失格必须画出专用标记，不能和普通空单元格一样全白。"""
+    from PySide6.QtGui import QImage, QPainter, QColor
+    from PySide6.QtWidgets import QStyleOptionViewItem
+    from lua_table_editor import Theme
+
+    src = ('T = {\n'
+           '    {id=1, A=1},\n'
+           '    {id=2},\n'
+           '    {id=3, A=""},\n'
+           '}')
+    d = LuaParser.parse(src)
+    m = LuaTableModel()
+    m.set_data(d)
+    view = LuaTableView()
+    view.setModel(m)
+    view.setItemDelegate(LuaTableDelegate())
+    view.resize(400, 200)
+    for c in range(m.columnCount()):
+        view.setColumnWidth(c, 80)
+    view.show()
+    app.processEvents()
+
+    delegate = view.itemDelegate()
+    col = d.field_names.index('A') + 1
+    marker_colors = {QColor(Theme.MISSING_TEXT).rgb(),
+                     QColor(Theme.MISSING_BORDER).rgb()}
+
+    def marker_pixels(row):
+        idx = m.index(row, col)
+        rect = view.visualRect(idx)
+        img = QImage(rect.width(), rect.height(), QImage.Format_ARGB32)
+        img.fill(QColor('#ff00ff').rgb())
+        p = QPainter(img)
+        p.translate(-rect.left(), -rect.top())
+        opt = QStyleOptionViewItem()
+        opt.rect = rect
+        opt.widget = view
+        opt.font = view.font()
+        delegate.paint(p, opt, idx)
+        p.end()
+        return sum(1 for y in range(img.height()) for x in range(img.width())
+                   if QColor(img.pixel(x, y)).rgb() in marker_colors)
+
+    assert marker_pixels(1) > 0, "缺失格没有绘制虚线框/占位符"
+    assert marker_pixels(0) == 0, "有字段的单元格被误标为缺失"
+    assert marker_pixels(2) == 0, "字段存在但为空的单元格被误标为缺失"
+    view.hide()
+
+
+def test_long_cell_not_hard_capped_by_char_count():
+    """长文本不再被固定 40 字符截断：列宽足够时可按宽度完整显示。"""
+    from PySide6.QtGui import QFontMetrics
+    from PySide6.QtCore import QRect
+    text = 'FrameCount=1, Weight=141.9, Path="Effect/FX_Hit", Duration=0.5, Level=3'
+    assert len(text) > 40
+    d = LuaParser.parse('T = {\n    {id=1, A=""},\n}')
+    m = LuaTableModel()
+    m.set_data(d)
+    view = LuaTableView()
+    view.setModel(m)
+    view.setItemDelegate(LuaTableDelegate())
+    view.show()
+    app.processEvents()
+    fm = QFontMetrics(view.font())
+    flags = Qt.TextWordWrap | Qt.TextWrapAnywhere
+    wide = QRect(0, 0, 900, 28)
+    assert view.itemDelegate()._elide_multiline(text, fm, wide, flags) == text, \
+        "宽列中超过 40 字符的文本仍被截断"
+
+
+def test_tall_row_shows_full_long_text():
+    """拉高行后按可用高度折行显示完整内容，而不是始终省略。"""
+    from PySide6.QtGui import QImage, QPainter, QColor, QFontMetrics
+    from PySide6.QtCore import QRect
+    from lua_table_editor import Theme
+    text = ('{FrameCount=1, Weight=141.9, Path="Effect/FX_Hit", '
+            'Sound="Hit_01", Duration=0.5, Level=3, Flag=true, '
+            'Desc="这是一段足够长的配置内容用于验证拉高行后完整显示"}')
+    d = LuaParser.parse('T = {\n    {id=1, A=""},\n}')
+    d.rows[0].data['A'] = text
+    m = LuaTableModel()
+    m.set_data(d)
+    view = LuaTableView()
+    view.setModel(m)
+    view.setItemDelegate(LuaTableDelegate())
+    view.resize(500, 300)
+    col = d.field_names.index('A') + 1
+    view.setColumnWidth(col, 220)
+    view.show()
+    app.processEvents()
+    delegate = view.itemDelegate()
+    fm = QFontMetrics(view.font())
+    flags = Qt.TextWordWrap | Qt.TextWrapAnywhere
+    idx = m.index(0, col)
+    rect = view.visualRect(idx)
+    normal_rect = QRect(0, 0, rect.width(), 28)
+    tall_rect = QRect(0, 0, rect.width(), 200)
+
+    assert delegate._elide_multiline(text, fm, normal_rect, flags) != text, \
+        "默认行高应省略超长文本"
+    assert delegate._elide_multiline(text, fm, tall_rect, flags) == text, \
+        "拉高行后应显示完整文本"
+
+    # 实际绘制验证：高行下半部分有文字像素（默认行没有）
+    bg = QColor(Theme.SURFACE).rgb()
+    img = QImage(tall_rect.width(), tall_rect.height(), QImage.Format_ARGB32)
+    img.fill(bg)
+    p = QPainter(img)
+    delegate._draw_cell_text(p, tall_rect, text, Theme.TEXT)
+    p.end()
+    lower_ink = sum(
+        1 for y in range(tall_rect.height() // 2, tall_rect.height())
+        for x in range(tall_rect.width())
+        if QColor(img.pixel(x, y)).rgb() != bg
+    )
+    assert lower_ink > 0, "拉高行后文本只画在上半部分，未利用新增行高"
+    view.hide()
+
+
 def main():
     tests = [
         test_bom_declaration_preserved,
@@ -912,6 +1105,13 @@ def main():
         test_header_click_selects_column,
         test_flags_cache_invalidation,
         test_comment_row_partial_repaint_keeps_text,
+        test_missing_field_role_distinguishes_missing_from_empty,
+        test_filling_missing_field_adds_key_and_undo_restores_absence,
+        test_missing_field_empty_input_stays_missing,
+        test_undo_present_empty_field_keeps_key,
+        test_missing_field_cell_drawn_with_marker,
+        test_long_cell_not_hard_capped_by_char_count,
+        test_tall_row_shows_full_long_text,
     ]
     print("=" * 68)
     print("Lua Table Editor 回归测试")
